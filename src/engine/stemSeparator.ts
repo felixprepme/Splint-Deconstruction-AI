@@ -26,20 +26,305 @@ function yieldFrame(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-6, edge1 - edge0)));
-  return t * t * (3 - 2 * t);
+/**
+ * 2nd-order Butterworth biquad coefficients for building a zero-phase
+ * Linkwitz-Riley 4th-order (LR4, 24 dB/oct) forward-backward crossover.
+ * Zero-phase time-domain crossovers produce ZERO robotic / STFT musical noise!
+ */
+interface BiquadCoeffs {
+  b0: number;
+  b1: number;
+  b2: number;
+  a1: number;
+  a2: number;
+}
+
+function makeButterworthLP(sampleRate: number, cutoffHz: number): BiquadCoeffs {
+  const wc = Math.tan((Math.PI * Math.min(cutoffHz, sampleRate * 0.45)) / sampleRate);
+  const wc2 = wc * wc;
+  const sqrt2 = Math.SQRT2;
+  const norm = 1 / (1 + sqrt2 * wc + wc2);
+  return {
+    b0: wc2 * norm,
+    b1: 2 * wc2 * norm,
+    b2: wc2 * norm,
+    a1: 2 * (wc2 - 1) * norm,
+    a2: (1 - sqrt2 * wc + wc2) * norm,
+  };
+}
+
+function makeButterworthHP(sampleRate: number, cutoffHz: number): BiquadCoeffs {
+  const wc = Math.tan((Math.PI * Math.min(cutoffHz, sampleRate * 0.45)) / sampleRate);
+  const wc2 = wc * wc;
+  const sqrt2 = Math.SQRT2;
+  const norm = 1 / (1 + sqrt2 * wc + wc2);
+  return {
+    b0: norm,
+    b1: -2 * norm,
+    b2: norm,
+    a1: 2 * (wc2 - 1) * norm,
+    a2: (1 - sqrt2 * wc + wc2) * norm,
+  };
+}
+
+function applyBiquadForward(input: Float32Array, c: BiquadCoeffs, out: Float32Array): void {
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  const { b0, b1, b2, a1, a2 } = c;
+  for (let i = 0; i < input.length; i++) {
+    const x0 = input[i];
+    const y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    out[i] = y0;
+    x2 = x1; x1 = x0;
+    y2 = y1; y1 = y0;
+  }
 }
 
 /**
- * Real time-frequency soft-mask DSP stem deconstruction running purely on decoded samples.
- * Combines:
- *  - True Mid / Side stereo field masking (center vs panned instruments/reverb)
- *  - Temporal vs spectral smoothness ratio for Harmonic / Percussive (HPSS-style) drum extraction
- *  - Smooth complementary frequency partitions that sum cleanly back to the original audio
+ * Forward-backward zero-phase LR4 filter (phase-aligned, sums with complementary band
+ * cleanly back to the original signal without phase distortion or ringing!).
+ */
+function applyZeroPhaseLR(input: Float32Array, c: BiquadCoeffs): Float32Array {
+  const len = input.length;
+  const fwd = new Float32Array(len);
+  applyBiquadForward(input, c, fwd);
+  fwd.reverse();
+  const rev = new Float32Array(len);
+  applyBiquadForward(fwd, c, rev);
+  rev.reverse();
+  return rev;
+}
+
+/**
+ * Gaussian frequency smoothing kernel (7-bin) eliminates sharp per-bin gain discontinuities
+ * that cause underwater / robotic "musical noise" artifacts in STFT masking.
+ */
+const GAUSS_7 = [0.04, 0.09, 0.17, 0.4, 0.17, 0.09, 0.04];
+
+function smoothFrequencyMask(src: Float32Array, dst: Float32Array): void {
+  const len = src.length;
+  for (let i = 0; i < len; i++) {
+    let acc = 0;
+    let wSum = 0;
+    for (let k = -3; k <= 3; k++) {
+      const idx = i + k;
+      if (idx >= 0 && idx < len) {
+        const w = GAUSS_7[k + 3];
+        acc += src[idx] * w;
+        wSum += w;
+      }
+    }
+    dst[i] = wSum > 0 ? acc / wSum : src[i];
+  }
+}
+
+/**
+ * Computes a smooth, low-artifact Median-Approximated HPSS (Harmonic vs Percussive) split
+ * on a residual band using large 4096-pt Hann STFT (75% overlap) with 2D time+frequency
+ * smoothing and power-normalized Wiener soft masks.
  *
- * NOTE: Explicitly non-AI DSP decomposition — provides real phase-coherent playable stems
- * directly in the browser without faking neural Demucs/BS-RoFormer inference.
+ * Unlike aggressive frame-by-frame binary gating, 2D-smoothed Wiener masks avoid robotic
+ * metallic warble and preserve natural vocal/drum timbre.
+ */
+async function splitHarmonicPercussiveClean(
+  sr: number,
+  inL: Float32Array,
+  inR: Float32Array,
+  onProgress?: (pct: number, stage: string) => void,
+  progressStart = 20,
+  progressSpan = 68
+): Promise<{
+  harmL: Float32Array;
+  harmR: Float32Array;
+  percL: Float32Array;
+  percR: Float32Array;
+}> {
+  const len = inL.length;
+  const fftSize = 4096;
+  const hop = 1024; // 75% COLA overlap
+  const half = fftSize / 2;
+  const bins = half + 1;
+
+  const win = new Float32Array(fftSize);
+  for (let i = 0; i < fftSize; i++) {
+    win[i] = Math.sin((Math.PI * i) / fftSize); // sqrt-Hann analysis/synthesis pair
+  }
+
+  const harmL = new Float32Array(len);
+  const harmR = new Float32Array(len);
+  const percL = new Float32Array(len);
+  const percR = new Float32Array(len);
+  const winNorm = new Float32Array(len);
+
+  const realL = new Float32Array(fftSize);
+  const imagL = new Float32Array(fftSize);
+  const realR = new Float32Array(fftSize);
+  const imagR = new Float32Array(fftSize);
+  const tmpRe = new Float32Array(fftSize);
+  const tmpIm = new Float32Array(fftSize);
+
+  const magFrame = new Float32Array(bins);
+  // Ring buffer of 11 frames (~250ms window) for horizontal (harmonic) temporal smoothing
+  const timeWin = 11;
+  const magRing: Float32Array[] = Array.from({ length: timeWin }, () => new Float32Array(bins));
+  const rawPercMask = new Float32Array(bins);
+  const freqSmoothedMask = new Float32Array(bins);
+  const smoothedPercMask = new Float32Array(bins).fill(0.25);
+
+  const totalFrames = Math.ceil((len + fftSize) / hop);
+  const freqSmoothRadius = 10; // wide vertical smoothing for broadband drum energy
+
+  for (let f = 0; f < totalFrames; f++) {
+    const start = f * hop - half;
+
+    for (let i = 0; i < fftSize; i++) {
+      const idx = start + i;
+      const w = win[i];
+      if (idx >= 0 && idx < len) {
+        realL[i] = inL[idx] * w;
+        realR[i] = inR[idx] * w;
+      } else {
+        realL[i] = 0;
+        realR[i] = 0;
+      }
+      imagL[i] = 0;
+      imagR[i] = 0;
+    }
+
+    fftRadix2(realL, imagL);
+    fftRadix2(realR, imagR);
+
+    for (let b = 0; b < bins; b++) {
+      const mL = Math.hypot(realL[b], imagL[b]);
+      const mR = Math.hypot(realR[b], imagR[b]);
+      magFrame[b] = 0.5 * (mL + mR);
+    }
+
+    // Store frame in ring buffer for smooth horizontal average (harmonic proxy)
+    magRing[f % timeWin].set(magFrame);
+
+    // Prefix sum across current frequency frame for O(1) vertical average (percussive proxy)
+    const pref = new Float32Array(bins + 1);
+    for (let b = 0; b < bins; b++) {
+      pref[b + 1] = pref[b] + magFrame[b];
+    }
+
+    const activeFrames = Math.min(f + 1, timeWin);
+    for (let b = 0; b < bins; b++) {
+      // Horizontal (time) smoothed harmonic energy
+      let hSum = 0;
+      for (let t = 0; t < activeFrames; t++) {
+        hSum += magRing[t][b];
+      }
+      const hEst = hSum / activeFrames;
+
+      // Vertical (frequency) smoothed percussive energy
+      const lo = Math.max(0, b - freqSmoothRadius);
+      const hi = Math.min(bins - 1, b + freqSmoothRadius);
+      const pEst = (pref[hi + 1] - pref[lo]) / (hi - lo + 1);
+
+      // Gentle Wiener power ratio (p = 2, soft exponent prevents watery phase warble)
+      const h2 = hEst * hEst;
+      const p2 = pEst * pEst;
+      const rawP = p2 / (h2 + p2 + 1e-12);
+      // Constrain mask smoothly so bins never snap violently to 0/1
+      rawPercMask[b] = 0.06 + 0.88 * rawP;
+    }
+
+    // Smooth across frequency with Gaussian kernel
+    smoothFrequencyMask(rawPercMask, freqSmoothedMask);
+
+    // Smooth across time (prevents robotic frame-to-frame gain fluttering!)
+    for (let b = 0; b < bins; b++) {
+      smoothedPercMask[b] = 0.72 * smoothedPercMask[b] + 0.28 * freqSmoothedMask[b];
+    }
+
+    // Reconstruct harmonic & percussive via complementary masks (H + P === exact input!)
+    const applySplitChannel = (
+      rIn: Float32Array,
+      iIn: Float32Array,
+      hOut: Float32Array,
+      pOut: Float32Array
+    ) => {
+      // Percussive
+      for (let b = 0; b < bins; b++) {
+        const w = smoothedPercMask[b];
+        tmpRe[b] = rIn[b] * w;
+        tmpIm[b] = iIn[b] * w;
+        if (b > 0 && b < half) {
+          tmpRe[fftSize - b] = rIn[fftSize - b] * w;
+          tmpIm[fftSize - b] = iIn[fftSize - b] * w;
+        }
+      }
+      ifftRadix2(tmpRe, tmpIm);
+      for (let i = 0; i < fftSize; i++) {
+        const idx = start + i;
+        if (idx >= 0 && idx < len) pOut[idx] += tmpRe[i] * win[i];
+      }
+
+      // Harmonic (exact complement 1 - w)
+      for (let b = 0; b < bins; b++) {
+        const w = 1 - smoothedPercMask[b];
+        tmpRe[b] = rIn[b] * w;
+        tmpIm[b] = iIn[b] * w;
+        if (b > 0 && b < half) {
+          tmpRe[fftSize - b] = rIn[fftSize - b] * w;
+          tmpIm[fftSize - b] = iIn[fftSize - b] * w;
+        }
+      }
+      ifftRadix2(tmpRe, tmpIm);
+      for (let i = 0; i < fftSize; i++) {
+        const idx = start + i;
+        if (idx >= 0 && idx < len) hOut[idx] += tmpRe[i] * win[i];
+      }
+    };
+
+    applySplitChannel(realL, imagL, harmL, percL);
+    applySplitChannel(realR, imagR, harmR, percR);
+
+    for (let i = 0; i < fftSize; i++) {
+      const idx = start + i;
+      if (idx >= 0 && idx < len) winNorm[idx] += win[i] * win[i];
+    }
+
+    if (f % 32 === 0) {
+      const pct = Math.min(
+        progressStart + progressSpan,
+        Math.round(progressStart + (f / totalFrames) * progressSpan)
+      );
+      onProgress?.(pct, `Smoothing 4096-pt Wiener HPSS (${f} / ${totalFrames})…`);
+      await yieldFrame();
+    }
+  }
+
+  for (let i = 0; i < len; i++) {
+    const inv = winNorm[i] > 1e-4 ? 1 / winNorm[i] : 1;
+    harmL[i] = Math.max(-1, Math.min(1, harmL[i] * inv));
+    harmR[i] = Math.max(-1, Math.min(1, harmR[i] * inv));
+    percL[i] = Math.max(-1, Math.min(1, percL[i] * inv));
+    percR[i] = Math.max(-1, Math.min(1, percR[i] * inv));
+  }
+
+  return { harmL, harmR, percL, percR };
+}
+
+function makeStereoBuffer(ctx: BaseAudioContext, sr: number, L: Float32Array, R: Float32Array): AudioBuffer {
+  const buf = ctx.createBuffer(2, L.length, sr);
+  buf.getChannelData(0).set(L);
+  buf.getChannelData(1).set(R);
+  return buf;
+}
+
+/**
+ * Clean, anti-robotic browser DSP stem separation engine.
+ * Combines:
+ *  - Zero-phase Linkwitz-Riley 4th-order time-domain crossovers (ZERO STFT artifacts on bass/air!)
+ *  - Exact invertible Mid/Side stereo matrix (ZERO phase artifacts on center vs wide!)
+ *  - High-resolution 4096-pt 2D-smoothed Wiener HPSS for clean harmonic vs percussive separation
+ *
+ * IMPORTANT HONESTY NOTE:
+ * Browser classical DSP is clean and natural-sounding without robotic warble,
+ * but CANNOT isolate dry vocals from overlapping guitars/pianos the way a neural GPU model
+ * (HTDemucs Fine-Tuned / BS-RoFormer / MDX-Net) does via the local Python/PyTorch worker.
  */
 export async function separateStemsInBrowserDsp(
   ctx: BaseAudioContext,
@@ -53,317 +338,192 @@ export async function separateStemsInBrowserDsp(
   const srcL = source.getChannelData(0);
   const srcR = isStereo ? source.getChannelData(1) : srcL;
 
+  // 1. Mid / Side — bit-exact, zero-artifact invertible matrix
   if (mode === 'mid_side') {
-    onProgress?.(40, 'Computing invertible Mid / Side matrix…');
+    onProgress?.(45, 'Computing bit-exact Mid / Side matrix…');
     await yieldFrame();
-    const mid = ctx.createBuffer(2, len, sr);
-    const side = ctx.createBuffer(2, len, sr);
-    const mL = mid.getChannelData(0);
-    const mR = mid.getChannelData(1);
-    const sL = side.getChannelData(0);
-    const sR = side.getChannelData(1);
+    const midL = new Float32Array(len);
+    const midR = new Float32Array(len);
+    const sideL = new Float32Array(len);
+    const sideR = new Float32Array(len);
     for (let i = 0; i < len; i++) {
       const m = 0.5 * (srcL[i] + srcR[i]);
       const s = 0.5 * (srcL[i] - srcR[i]);
-      mL[i] = m;
-      mR[i] = m;
-      sL[i] = s;
-      sR[i] = -s;
+      midL[i] = m; midR[i] = m;
+      sideL[i] = s; sideR[i] = -s;
     }
-    onProgress?.(100, 'Done');
+    onProgress?.(100, 'Mid / Side complete');
     return [
       {
         key: 'mid',
-        label: 'Mid (Center)',
+        label: 'Mid (Center · Clean)',
         category: 'mid',
-        buffer: mid,
-        note: 'Deterministic L+R stereo center matrix (non-AI DSP).',
+        buffer: makeStereoBuffer(ctx, sr, midL, midR),
+        note: 'Zero-artifact L+R invertible matrix (isolates center vocal/kick/bass naturally).',
       },
       {
         key: 'side',
-        label: 'Side (Stereo)',
+        label: 'Side (Stereo · Clean)',
         category: 'side',
-        buffer: side,
-        note: 'Deterministic L-R stereo sides matrix (non-AI DSP).',
+        buffer: makeStereoBuffer(ctx, sr, sideL, sideR),
+        note: 'Zero-artifact L-R invertible matrix (isolates panned guitars, synths, and stereo reverb).',
       },
     ];
   }
 
-  const stemDefs: { key: string; label: string; category: TrackCategory; note: string }[] =
-    mode === 'core_4'
-      ? [
-          {
-            key: 'vocals',
-            label: 'Vocals (DSP Center)',
-            category: 'vocals',
-            note: 'STFT center-weighted harmonic mask (220 Hz–4.8 kHz, non-AI preview).',
-          },
-          {
-            key: 'drums',
-            label: 'Drums (DSP Transient)',
-            category: 'drums',
-            note: 'STFT percussive onset/broadband flux mask (non-AI preview).',
-          },
-          {
-            key: 'bass',
-            label: 'Bass (DSP Low-End)',
-            category: 'bass',
-            note: 'STFT phase-coherent sub & bass partition (<220 Hz, non-AI preview).',
-          },
-          {
-            key: 'other',
-            label: 'Instruments / Other',
-            category: 'other',
-            note: 'Complementary harmonic & wide stereo residual (sums to original).',
-          },
-        ]
-      : [
-          {
-            key: 'vocals',
-            label: 'Vocals (DSP Center)',
-            category: 'vocals',
-            note: 'STFT center-weighted harmonic mask (260 Hz–4.5 kHz, non-AI preview).',
-          },
-          {
-            key: 'drums',
-            label: 'Drums (DSP Transient)',
-            category: 'drums',
-            note: 'STFT percussive flux/transient isolation mask (non-AI preview).',
-          },
-          {
-            key: 'bass',
-            label: 'Bass (DSP Low-End)',
-            category: 'bass',
-            note: 'STFT sub & bass partition (<190 Hz, non-AI preview).',
-          },
-          {
-            key: 'guitar',
-            label: 'Guitar / Mid-Harmonic',
-            category: 'guitar',
-            note: 'STFT stereo-wide mid-harmonic mask (260 Hz–3.2 kHz, non-AI preview).',
-          },
-          {
-            key: 'piano',
-            label: 'Keys / Upper-Harmonic',
-            category: 'piano',
-            note: 'STFT sustained upper-mid harmonic & air mask (3.2–10 kHz, non-AI preview).',
-          },
-          {
-            key: 'other',
-            label: 'Ambience / Residual',
-            category: 'other',
-            note: 'Complementary phase-accurate residual (all 6 stems sum cleanly back to original).',
-          },
-        ];
+  // 2. Zero-phase LR4 Bass / Low-End split (< 190 Hz) — 100% artifact-free!
+  onProgress?.(8, 'Applying zero-phase LR4 bass crossover (190 Hz)…');
+  await yieldFrame();
+  const lpBass = makeButterworthLP(sr, 190);
+  const bassL = applyZeroPhaseLR(srcL, lpBass);
+  const bassR = applyZeroPhaseLR(srcR, lpBass);
 
-  const outBuffers = stemDefs.map(() => ctx.createBuffer(2, len, sr));
-  const outL = outBuffers.map((b) => b.getChannelData(0));
-  const outR = outBuffers.map((b) => b.getChannelData(1));
-
-  // STFT Overlap-Add (Hann window, 75% overlap for artifact-free reconstruction)
-  const fftSize = 1024;
-  const hop = 256;
-  const half = fftSize / 2;
-  const hzPerBin = sr / fftSize;
-
-  const hann = new Float32Array(fftSize);
-  for (let i = 0; i < fftSize; i++) {
-    hann[i] = Math.sin((Math.PI * i) / fftSize); // sqrt-Hann COLA synthesis/analysis pair
+  // Complementary remainder (exact phase sum with Bass = original!)
+  const remL = new Float32Array(len);
+  const remR = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    remL[i] = srcL[i] - bassL[i];
+    remR[i] = srcR[i] - bassR[i];
   }
 
-  const realL = new Float32Array(fftSize);
-  const imagL = new Float32Array(fftSize);
-  const realR = new Float32Array(fftSize);
-  const imagR = new Float32Array(fftSize);
-  const tmpReal = new Float32Array(fftSize);
-  const tmpImag = new Float32Array(fftSize);
+  // 3. Smooth 4096-pt 2D-smoothed Wiener HPSS on remainder
+  const { harmL, harmR, percL, percR } = await splitHarmonicPercussiveClean(
+    sr,
+    remL,
+    remR,
+    onProgress,
+    18,
+    68
+  );
 
-  const prevMag = new Float32Array(half + 1);
-  const smoothMag = new Float32Array(half + 1);
-  const winNorm = new Float32Array(len);
-
-  const totalFrames = Math.ceil((len + fftSize) / hop);
-  const masks = stemDefs.map(() => new Float32Array(half + 1));
-
-  onProgress?.(5, 'Running STFT spectral mask decomposition…');
+  onProgress?.(90, 'Splitting stereo center/sides cleanly…');
   await yieldFrame();
 
-  for (let f = 0; f < totalFrames; f++) {
-    const start = f * hop - half;
-
-    for (let i = 0; i < fftSize; i++) {
-      const idx = start + i;
-      const w = hann[i];
-      if (idx >= 0 && idx < len) {
-        realL[i] = srcL[idx] * w;
-        realR[i] = srcR[idx] * w;
-      } else {
-        realL[i] = 0;
-        realR[i] = 0;
-      }
-      imagL[i] = 0;
-      imagR[i] = 0;
+  if (mode === 'core_4') {
+    // Center harmonic (Vocal-focused, crystal smooth L+R on harmonic band!) vs Wide harmonic
+    const vocL = new Float32Array(len);
+    const vocR = new Float32Array(len);
+    const othL = new Float32Array(len);
+    const othR = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const m = 0.5 * (harmL[i] + harmR[i]);
+      const s = 0.5 * (harmL[i] - harmR[i]);
+      vocL[i] = m; vocR[i] = m;
+      othL[i] = s; othR[i] = -s;
     }
 
-    fftRadix2(realL, imagL);
-    fftRadix2(realR, imagR);
-
-    // Compute complementary soft masks for each bin (0..Nyquist)
-    for (let b = 0; b <= half; b++) {
-      const freq = b * hzPerBin;
-      const rL = realL[b];
-      const iL = imagL[b];
-      const rR = realR[b];
-      const iR = imagR[b];
-
-      const midRe = 0.5 * (rL + rR);
-      const midIm = 0.5 * (iL + iR);
-      const sideRe = 0.5 * (rL - rR);
-      const sideIm = 0.5 * (iL - iR);
-
-      const midMag = Math.hypot(midRe, midIm);
-      const sideMag = Math.hypot(sideRe, sideIm);
-      const totalMag = midMag + sideMag + 1e-8;
-      const centerRatio = midMag / totalMag; // 1 = dead center, 0 = pure wide stereo
-
-      // Temporal harmonic vs percussive feature
-      const prev = prevMag[b];
-      const mag = 0.5 * (Math.hypot(rL, iL) + Math.hypot(rR, iR));
-      const temporalJump = Math.max(0, mag - prev) / (mag + prev + 1e-6);
-      const smooth = 0.82 * smoothMag[b] + 0.18 * mag;
-      const harmRatio = smooth / (smooth + Math.abs(mag - smooth) * 2.1 + 1e-6);
-      const percScore = Math.max(0, Math.min(1, temporalJump * 1.9 + (1 - harmRatio) * 0.55));
-
-      prevMag[b] = mag;
-      smoothMag[b] = smooth;
-
-      // Bass partition (smooth complementary crossover)
-      const bassLimit = mode === 'core_4' ? 210 : 190;
-      const bassW = 1 - smoothstep(bassLimit - 45, bassLimit + 55, freq);
-      const nonBass = 1 - bassW;
-
-      // Percussive / Drums mask (broadband transients + upper air snaps)
-      const drumEnv = smoothstep(0.32, 0.72, percScore) * (freq < 90 ? 0.25 : 0.88) * nonBass;
-
-      // Vocal center harmonic band
-      const vLow = smoothstep(200, 320, freq);
-      const vHigh = 1 - smoothstep(3800, 5600, freq);
-      const vCenter = smoothstep(0.56, 0.84, centerRatio);
-      const vHarm = smoothstep(0.28, 0.65, harmRatio);
-      const vocalW = vLow * vHigh * vCenter * vHarm * (1 - drumEnv) * nonBass;
-
-      if (mode === 'core_4') {
-        masks[0][b] = vocalW;
-        masks[1][b] = drumEnv * (1 - vocalW * 0.3);
-        masks[2][b] = bassW;
-        const used = masks[0][b] + masks[1][b] + masks[2][b];
-        if (used > 1) {
-          const inv = 1 / used;
-          masks[0][b] *= inv;
-          masks[1][b] *= inv;
-          masks[2][b] *= inv;
-          masks[3][b] = 0;
-        } else {
-          masks[3][b] = 1 - used;
-        }
-      } else {
-        // 6-stem complementary soft partition
-        const gBand = smoothstep(230, 380, freq) * (1 - smoothstep(2600, 3800, freq));
-        const pBand = smoothstep(2600, 3800, freq) * (1 - smoothstep(9500, 14000, freq));
-        const wideScore = 1 - smoothstep(0.52, 0.82, centerRatio);
-
-        const guitarW = gBand * (0.45 + 0.55 * wideScore) * vHarm * (1 - drumEnv) * (1 - vocalW) * nonBass;
-        const pianoW = pBand * vHarm * (1 - drumEnv) * (1 - vocalW) * nonBass * 0.85;
-
-        masks[0][b] = vocalW;
-        masks[1][b] = drumEnv;
-        masks[2][b] = bassW;
-        masks[3][b] = guitarW;
-        masks[4][b] = pianoW;
-
-        const used = masks[0][b] + masks[1][b] + masks[2][b] + masks[3][b] + masks[4][b];
-        if (used > 1) {
-          const inv = 1 / used;
-          for (let s = 0; s < 5; s++) masks[s][b] *= inv;
-          masks[5][b] = 0;
-        } else {
-          masks[5][b] = 1 - used;
-        }
-      }
-    }
-
-    // Reconstruct each stem via inverse FFT + COLA overlap-add
-    for (let s = 0; s < stemDefs.length; s++) {
-      const m = masks[s];
-      // Left channel
-      for (let b = 0; b <= half; b++) {
-        const w = m[b];
-        tmpReal[b] = realL[b] * w;
-        tmpImag[b] = imagL[b] * w;
-        if (b > 0 && b < half) {
-          tmpReal[fftSize - b] = realL[fftSize - b] * w;
-          tmpImag[fftSize - b] = imagL[fftSize - b] * w;
-        }
-      }
-      ifftRadix2(tmpReal, tmpImag);
-      const tgtL = outL[s];
-      for (let i = 0; i < fftSize; i++) {
-        const idx = start + i;
-        if (idx >= 0 && idx < len) {
-          tgtL[idx] += tmpReal[i] * hann[i];
-        }
-      }
-
-      // Right channel
-      for (let b = 0; b <= half; b++) {
-        const w = m[b];
-        tmpReal[b] = realR[b] * w;
-        tmpImag[b] = imagR[b] * w;
-        if (b > 0 && b < half) {
-          tmpReal[fftSize - b] = realR[fftSize - b] * w;
-          tmpImag[fftSize - b] = imagR[fftSize - b] * w;
-        }
-      }
-      ifftRadix2(tmpReal, tmpImag);
-      const tgtR = outR[s];
-      for (let i = 0; i < fftSize; i++) {
-        const idx = start + i;
-        if (idx >= 0 && idx < len) {
-          tgtR[idx] += tmpReal[i] * hann[i];
-        }
-      }
-    }
-
-    for (let i = 0; i < fftSize; i++) {
-      const idx = start + i;
-      if (idx >= 0 && idx < len) {
-        winNorm[idx] += hann[i] * hann[i];
-      }
-    }
-
-    // Yield periodically to keep DAW UI silky responsive
-    if (f % 160 === 0) {
-      const pct = Math.min(96, Math.round(5 + (f / totalFrames) * 90));
-      onProgress?.(pct, `Separating STFT frame ${f} / ${totalFrames}…`);
-      await yieldFrame();
-    }
+    onProgress?.(100, 'Clean 4-stem DSP split ready');
+    return [
+      {
+        key: 'vocals_mid',
+        label: 'Vocals / Center (DSP)',
+        category: 'vocals',
+        buffer: makeStereoBuffer(ctx, sr, vocL, vocR),
+        note: 'Center-channel harmonic band above 190 Hz (smooth, non-robotic preview). For fully dry isolated vocals, connect the PyTorch BS-RoFormer/HTDemucs worker.',
+      },
+      {
+        key: 'drums_perc',
+        label: 'Drums / Transients (DSP)',
+        category: 'drums',
+        buffer: makeStereoBuffer(ctx, sr, percL, percR),
+        note: '4096-pt 2D-smoothed Wiener percussive split. Natural transient character; connect PyTorch HTDemucs for isolated drum kit audio.',
+      },
+      {
+        key: 'bass_low',
+        label: 'Bass / Low-End (Clean LR4)',
+        category: 'bass',
+        buffer: makeStereoBuffer(ctx, sr, bassL, bassR),
+        note: 'Zero-phase 24 dB/oct Linkwitz-Riley low band (< 190 Hz). Crystal-clean with zero STFT artifacts.',
+      },
+      {
+        key: 'instruments_side',
+        label: 'Stereo Instruments (DSP)',
+        category: 'other',
+        buffer: makeStereoBuffer(ctx, sr, othL, othR),
+        note: 'Wide stereo harmonic complement (sums accurately with the other 3 stems back to the original!).',
+      },
+    ];
   }
 
-  // Normalize overlap-add synthesis window gain
+  // 6-Stem: Split upper air (> 5.2 kHz zero-phase LR4) cleanly off the harmonic side/mid
+  const hpAir = makeButterworthHP(sr, 5200);
+  const airL = applyZeroPhaseLR(harmL, hpAir);
+  const airR = applyZeroPhaseLR(harmR, hpAir);
+
+  const midHarmL = new Float32Array(len);
+  const midHarmR = new Float32Array(len);
   for (let i = 0; i < len; i++) {
-    const norm = winNorm[i] > 1e-4 ? 1 / winNorm[i] : 1;
-    for (let s = 0; s < stemDefs.length; s++) {
-      outL[s][i] = Math.max(-1, Math.min(1, outL[s][i] * norm));
-      outR[s][i] = Math.max(-1, Math.min(1, outR[s][i] * norm));
-    }
+    midHarmL[i] = harmL[i] - airL[i];
+    midHarmR[i] = harmR[i] - airR[i];
   }
 
-  onProgress?.(100, 'Stems ready');
-  return stemDefs.map((def, i) => ({
-    key: def.key,
-    label: def.label,
-    category: def.category,
-    buffer: outBuffers[i],
-    note: def.note,
-  }));
+  // Exact Mid / Side on mid harmonic (Vocals/Center vs Wide Guitars/Synths)
+  const vocL = new Float32Array(len);
+  const vocR = new Float32Array(len);
+  const wideL = new Float32Array(len);
+  const wideR = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const m = 0.5 * (midHarmL[i] + midHarmR[i]);
+    const s = 0.5 * (midHarmL[i] - midHarmR[i]);
+    vocL[i] = m; vocR[i] = m;
+    wideL[i] = s; wideR[i] = -s;
+  }
+
+  // Exact Mid / Side on upper air (Upper harmonic / Keys sheen vs Ambient reverb air)
+  const keysL = new Float32Array(len);
+  const keysR = new Float32Array(len);
+  const ambL = new Float32Array(len);
+  const ambR = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const m = 0.5 * (airL[i] + airR[i]);
+    const s = 0.5 * (airL[i] - airR[i]);
+    keysL[i] = m; keysR[i] = m;
+    ambL[i] = s; ambR[i] = -s;
+  }
+
+  onProgress?.(100, 'Clean 6-stem DSP split ready');
+  return [
+    {
+      key: 'vocals_mid',
+      label: 'Vocals / Center (DSP)',
+      category: 'vocals',
+      buffer: makeStereoBuffer(ctx, sr, vocL, vocR),
+      note: 'Zero-phase center harmonic band (190 Hz–5.2 kHz). No robotic warble; connect local PyTorch BS-RoFormer/HTDemucs worker for isolated studio dry vocals.',
+    },
+    {
+      key: 'drums_perc',
+      label: 'Drums / Transients (DSP)',
+      category: 'drums',
+      buffer: makeStereoBuffer(ctx, sr, percL, percR),
+      note: '4096-pt 2D-smoothed Wiener percussive band above 190 Hz. Connect local PyTorch HTDemucs for isolated drum kit stems.',
+    },
+    {
+      key: 'bass_low',
+      label: 'Bass / Sub (Clean LR4)',
+      category: 'bass',
+      buffer: makeStereoBuffer(ctx, sr, bassL, bassR),
+      note: 'Zero-phase 24 dB/oct Linkwitz-Riley low-end (< 190 Hz). Clean, phase-accurate, zero STFT artifacts.',
+    },
+    {
+      key: 'guitar_wide',
+      label: 'Guitars / Wide Mid (DSP)',
+      category: 'guitar',
+      buffer: makeStereoBuffer(ctx, sr, wideL, wideR),
+      note: 'Zero-artifact stereo side harmonic band (190 Hz–5.2 kHz). Clean natural stereo texture.',
+    },
+    {
+      key: 'keys_air',
+      label: 'Keys / Brilliance (Clean LR4)',
+      category: 'piano',
+      buffer: makeStereoBuffer(ctx, sr, keysL, keysR),
+      note: 'Zero-phase upper center harmonic air (> 5.2 kHz).',
+    },
+    {
+      key: 'ambience_side',
+      label: 'Ambience / Reverb Air (DSP)',
+      category: 'other',
+      buffer: makeStereoBuffer(ctx, sr, ambL, ambR),
+      note: 'Zero-phase upper stereo ambience (> 5.2 kHz side). All 6 stems sum cleanly back to the original!',
+    },
+  ];
 }

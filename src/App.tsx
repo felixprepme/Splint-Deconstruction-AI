@@ -35,8 +35,7 @@ import {
 } from './engine/storage';
 import { MODEL_REGISTRY } from './engine/modelRegistry';
 import { formatHz, formatTimecode, makeId } from './engine/format';
-import { Sidebar } from './components/Sidebar';
-import { TransportBar } from './components/TransportBar';
+import { TopRibbon } from './components/TopRibbon';
 import { HomeView } from './views/HomeView';
 import { NewSessionView } from './views/NewSessionView';
 import { AnalysisView } from './views/AnalysisView';
@@ -52,22 +51,7 @@ import { ExportCentreView } from './views/ExportCentreView';
 import { ModelManagerView } from './views/ModelManagerView';
 import { SettingsView } from './views/SettingsView';
 
-const SECTION_LABELS: Record<NavSection, string> = {
-  home: 'Home / Projects',
-  'new-session': 'New Session',
-  analysis: 'Audio Analysis',
-  separation: 'Stem Separation',
-  recursive: 'Recursive Tree',
-  multitrack: 'Multitrack Studio',
-  spectral: 'Spectral Editor',
-  vocal: 'Vocal Studio',
-  drum: 'Drum Studio',
-  assistant: 'AI Assistant',
-  mixer: 'Mixer',
-  export: 'Export Centre',
-  models: 'Model Manager',
-  settings: 'Settings',
-};
+const JOB_ID_SAFE = /^[a-zA-Z0-9_-]{1,64}$/;
 
 function guessCategoryFromName(name: string): TrackCategory {
   const n = name.toLowerCase();
@@ -107,7 +91,6 @@ export default function App() {
   const [projects, setProjects] = useState<SplintProject[]>(() => loadProjects());
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => loadActiveProjectId());
   const [activeSection, setActiveSection] = useState<NavSection>('home');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [settings, setSettings] = useState<StudioSettings>(() => loadSettings());
 
   const [isPlaying, setIsPlaying] = useState(false);
@@ -136,6 +119,13 @@ export default function App() {
   const [refreshingWorker, setRefreshingWorker] = useState(false);
 
   const globalImportRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
   const showToast = useCallback((message: string) => {
@@ -494,7 +484,7 @@ export default function App() {
     }
 
     setSeparationBusy(true);
-    setSeparationProgress({ pct: 2, stage: 'Preparing STFT analysis window…' });
+    setSeparationProgress({ pct: 2, stage: 'Preparing zero-phase LR4 crossovers & 4096-pt Wiener STFT…' });
 
     try {
       const ctx = audioEngine.ensureContext();
@@ -516,10 +506,10 @@ export default function App() {
         const isMidSide = mode === 'mid_side';
         const origin = isMidSide ? 'dsp_mid_side' : 'dsp_stft_split';
         const method = isMidSide
-          ? 'DSP Mid/Side Matrix (Non-AI)'
+          ? 'DSP Mid/Side Matrix (Exact, Non-AI)'
           : mode === 'core_4'
-            ? 'STFT 4-Stem Mask (DSP Preview)'
-            : 'STFT 6-Stem Mask (DSP Preview)';
+            ? 'LR4 + 4096-pt Wiener 4-Stem (DSP Preview)'
+            : 'LR4 + 4096-pt Wiener 6-Stem (DSP Preview)';
 
         const track: AudioTrackRecord = {
           id,
@@ -555,7 +545,7 @@ export default function App() {
           label: track.name,
           category: stem.category,
           origin,
-          modelName: isMidSide ? 'Mid / Side Stereo Matrix' : 'STFT Soft-Mask Separator (Non-AI)',
+          modelName: isMidSide ? 'Mid / Side Stereo Matrix' : 'LR4 + 4096-pt Wiener Separator (Non-AI)',
           method,
           profile: null,
           createdAt: track.createdAt,
@@ -594,7 +584,8 @@ export default function App() {
     profile: ProcessingProfile;
     targetStems: string[];
   }) => {
-    if (!activeProject) return;
+    if (!activeProject || separationBusy) return;
+    const projectId = activeProject.id;
     const parent = activeProject.tracks.find((t) => t.id === params.parentTrackId);
     const model = MODEL_REGISTRY.find((m) => m.id === params.modelId);
     if (!parent || !model) return;
@@ -604,9 +595,16 @@ export default function App() {
       return;
     }
 
-    const jobBase: SeparationJobRecord = {
+    const patchJob = (jobId: string, patch: Partial<SeparationJobRecord>) => {
+      updateProject(projectId, (p) => ({
+        ...p,
+        jobs: p.jobs.map((j) => (j.id === jobId ? { ...j, ...patch } : j)),
+      }));
+    };
+
+    const jobRecord: SeparationJobRecord = {
       id: makeId('job'),
-      projectId: activeProject.id,
+      projectId,
       parentTrackId: parent.id,
       modelId: model.id,
       modelName: model.name,
@@ -614,45 +612,241 @@ export default function App() {
       targetStems: params.targetStems,
       status: 'queued',
       progress: 0,
-      message: 'Submitting to local Python/PyTorch worker…',
+      message: 'Checking local Python/PyTorch worker…',
       createdAt: new Date().toISOString(),
       completedAt: null,
     };
 
-    try {
-      const res = await fetch('/api/worker/jobs', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          modelId: params.modelId,
-          profile: params.profile,
-          targetStems: params.targetStems,
-          parentTrackId: parent.id,
-          sourceFileName: parent.metadata.fileName,
-          sampleRate: parent.metadata.sampleRate,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        jobBase.status = res.status === 503 ? 'blocked_no_worker' : 'failed';
-        jobBase.message = data.error || 'Worker rejected the separation request.';
-        showToast(res.status === 503 ? 'Queued plan — connect local Python/PyTorch worker to execute.' : jobBase.message);
-      } else {
-        jobBase.id = data.id || jobBase.id;
-        jobBase.status = 'running';
-        jobBase.message = data.message || 'Running on local Python/PyTorch worker.';
-        showToast(`Submitted ${model.name} job to local worker.`);
-      }
-    } catch {
-      jobBase.status = 'failed';
-      jobBase.message = 'Failed to reach server worker bridge.';
-      showToast(jobBase.message);
+    if (!workerStatus.connected) {
+      jobRecord.status = 'blocked_no_worker';
+      jobRecord.message =
+        'Local Python/PyTorch Demucs worker is not connected. Launch native/python_worker/worker.py and set SPLINT_WORKER_URL for studio-clean isolated neural stems.';
+      updateProject(projectId, (p) => ({
+        ...p,
+        jobs: [jobRecord, ...p.jobs],
+      }));
+      showToast('Worker not connected — launch python/worker.py to run genuine Demucs separation.');
+      return;
     }
 
-    updateProject(activeProject.id, (p) => ({
-      ...p,
-      jobs: [jobBase, ...p.jobs],
-    }));
+    setSeparationBusy(true);
+    setSeparationProgress({ pct: 4, stage: `Preparing "${parent.name}" for ${model.name}…` });
+
+    try {
+      let uploadBlob = await loadAudioBlob(parent.audioBlobKey);
+      let uploadName = parent.metadata.fileName || `${parent.name}.wav`;
+      if (!uploadBlob) {
+        const buf = audioEngine.getTrackBuffer(parent.id);
+        if (!buf) {
+          throw new Error('Source audio buffer is not available for upload.');
+        }
+        uploadBlob = encodeAudioBufferToWav(buf, 24);
+        uploadName = `${parent.name}.wav`;
+      }
+
+      const formData = new FormData();
+      formData.append('file', uploadBlob, uploadName);
+      formData.append('model_id', params.modelId);
+      formData.append('profile', params.profile);
+
+      setSeparationProgress({ pct: 8, stage: `Uploading audio to local ${model.name} worker…` });
+      const res = await fetch('/api/worker/separate', {
+        method: 'POST',
+        body: formData,
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        jobRecord.status = res.status === 503 ? 'blocked_no_worker' : 'failed';
+        jobRecord.message = data.error || 'Worker rejected the separation request.';
+        updateProject(projectId, (p) => ({ ...p, jobs: [jobRecord, ...p.jobs] }));
+        showToast(jobRecord.message);
+        return;
+      }
+
+      const activeJobId = typeof data.id === 'string' && JOB_ID_SAFE.test(data.id) ? data.id : jobRecord.id;
+      jobRecord.id = activeJobId;
+      jobRecord.status = 'running';
+      jobRecord.progress = typeof data.progress === 'number' ? data.progress : 10;
+      jobRecord.message = data.message || `Running ${model.name} on local PyTorch worker…`;
+
+      updateProject(projectId, (p) => ({ ...p, jobs: [jobRecord, ...p.jobs] }));
+      showToast(`Uploaded to local worker — running ${model.name}.`);
+
+      // Poll worker job until completed, failed, or timed out (max ~10 minutes)
+      let finishedJob: {
+        status?: string;
+        progress?: number;
+        message?: string;
+        stems?: { name?: string; url?: string }[];
+      } | null = null;
+
+      for (let attempt = 0; attempt < 300; attempt++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (!mountedRef.current) return;
+
+        const pollRes = await fetch(`/api/worker/jobs/${encodeURIComponent(activeJobId)}`);
+        const pollData = await pollRes.json().catch(() => ({}));
+        if (!pollRes.ok) {
+          throw new Error(pollData.error || 'Lost connection to worker job status.');
+        }
+
+        const pct = typeof pollData.progress === 'number' ? pollData.progress : 15;
+        const msg = typeof pollData.message === 'string' ? pollData.message : 'Separating stems…';
+        setSeparationProgress({ pct, stage: msg });
+        patchJob(activeJobId, {
+          status: pollData.status === 'completed' ? 'completed' : pollData.status === 'failed' ? 'failed' : 'running',
+          progress: pct,
+          message: msg,
+        });
+
+        if (pollData.status === 'completed' || pollData.status === 'failed') {
+          finishedJob = pollData;
+          break;
+        }
+      }
+
+      if (!finishedJob) {
+        patchJob(activeJobId, { status: 'failed', message: 'Timed out waiting for local worker job.' });
+        showToast('Timed out waiting for Demucs worker job.');
+        return;
+      }
+
+      if (finishedJob.status === 'failed') {
+        showToast(finishedJob.message || 'Neural separation worker reported a failure.');
+        return;
+      }
+
+      const stemItems = Array.isArray(finishedJob.stems)
+        ? finishedJob.stems.filter(
+            (s): s is { name: string; url?: string } =>
+              typeof s?.name === 'string' && JOB_ID_SAFE.test(s.name)
+          )
+        : [];
+
+      if (stemItems.length === 0) {
+        patchJob(activeJobId, { status: 'failed', message: 'Worker completed without returning WAV stems.' });
+        showToast('Worker returned no stem files.');
+        return;
+      }
+
+      setSeparationProgress({ pct: 92, stage: `Importing ${stemItems.length} neural WAV stems…` });
+      const ctx = audioEngine.ensureContext();
+      const parentNode = activeProject.extractionTree.find((n) => n.trackId === parent.id);
+      const newTracks: AudioTrackRecord[] = [];
+      const newNodes: ExtractionNode[] = [];
+
+      for (const stemItem of stemItems) {
+        const stemRes = await fetch(
+          `/api/worker/jobs/${encodeURIComponent(activeJobId)}/stems/${encodeURIComponent(stemItem.name)}`
+        );
+        if (!stemRes.ok) continue;
+        const wavBlob = await stemRes.blob();
+        const decoded = await ctx.decodeAudioData(await wavBlob.arrayBuffer());
+        const id = makeId('trk');
+        const blobKey = `blob_${id}`;
+        await saveAudioBlob(blobKey, wavBlob);
+        audioEngine.setTrackBuffer(id, decoded);
+
+        const category = guessCategoryFromName(stemItem.name);
+        const label = stemItem.name
+          .replace(/[_-]+/g, ' ')
+          .replace(/\b\w/g, (ch) => ch.toUpperCase());
+
+        const track: AudioTrackRecord = {
+          id,
+          projectId,
+          name: label,
+          category,
+          color: TRACK_COLORS[category],
+          origin: 'neural_separation',
+          parentTrackId: parent.id,
+          extractionMethod: `${model.name} (Neural GPU/CPU)`,
+          modelId: model.id,
+          profile: params.profile,
+          confidenceNote: 'Genuine neural stem extracted by local Python/PyTorch Demucs worker.',
+          createdAt: new Date().toISOString(),
+          audioBlobKey: blobKey,
+          metadata: {
+            ...parent.metadata,
+            fileName: `${parent.name}_${stemItem.name}.wav`,
+            fileSizeBytes: wavBlob.size,
+            formatLabel: 'WAV (Neural Stem)',
+            sampleRate: decoded.sampleRate,
+            channels: decoded.numberOfChannels,
+            durationSec: decoded.duration,
+            importedAt: new Date().toISOString(),
+          },
+          peaks: computePeaks(decoded, 1200),
+          ...makeDefaultTrackMix(),
+        };
+
+        const node: ExtractionNode = {
+          id: makeId('node'),
+          trackId: id,
+          parentNodeId: parentNode?.id ?? null,
+          label,
+          category,
+          origin: 'neural_separation',
+          modelName: model.name,
+          method: `${model.name} (${params.profile.replace(/_/g, ' ')})`,
+          profile: params.profile,
+          createdAt: track.createdAt,
+          confidenceNote: track.confidenceNote || '',
+        };
+
+        newTracks.push(track);
+        newNodes.push(node);
+      }
+
+      if (newTracks.length === 0) {
+        patchJob(activeJobId, { status: 'failed', message: 'Failed to download/decode WAV stems from worker.' });
+        showToast('Could not decode neural stems returned by worker.');
+        return;
+      }
+
+      updateProject(projectId, (p) => ({
+        ...p,
+        tracks: [
+          ...p.tracks.map((t) => (t.id === parent.id ? { ...t, mute: true } : t)),
+          ...newTracks,
+        ],
+        extractionTree: [...p.extractionTree, ...newNodes],
+        jobs: p.jobs.map((j) =>
+          j.id === activeJobId
+            ? {
+                ...j,
+                status: 'completed',
+                progress: 100,
+                completedAt: new Date().toISOString(),
+                message: `Imported ${newTracks.length} neural stems via ${model.name}.`,
+              }
+            : j
+        ),
+      }));
+      setDurationSec(audioEngine.getDuration());
+      showToast(`Imported ${newTracks.length} studio-clean ${model.name} stems (parent muted).`);
+      setActiveSection('multitrack');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to reach server worker bridge.';
+      jobRecord.status = 'failed';
+      jobRecord.message = msg;
+      updateProject(projectId, (p) => {
+        const exists = p.jobs.some((j) => j.id === jobRecord.id);
+        return {
+          ...p,
+          jobs: exists
+            ? p.jobs.map((j) => (j.id === jobRecord.id ? { ...j, status: 'failed', message: msg } : j))
+            : [jobRecord, ...p.jobs],
+        };
+      });
+      showToast(msg);
+    } finally {
+      if (mountedRef.current) {
+        setSeparationBusy(false);
+        setTimeout(() => setSeparationProgress(null), 900);
+      }
+    }
   };
 
   const handleQueuePlannedStep = async (step: AssistantPipelineStep) => {
@@ -751,44 +945,35 @@ export default function App() {
   };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-obsidian text-ink-primary">
-      <Sidebar
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-obsidian text-ink-primary">
+      <TopRibbon
         activeSection={activeSection}
-        onSelect={setActiveSection}
-        hasActiveProject={Boolean(activeProject)}
-        trackCount={activeProject?.tracks.length ?? 0}
+        onSelectSection={setActiveSection}
+        project={activeProject}
+        isPlaying={isPlaying}
+        currentTimeSec={currentTimeSec}
+        durationSec={durationSec}
+        auditionMode={auditionMode}
         workerConnected={workerStatus.connected}
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onAuditionModeChange={(mode) => {
+          setAuditionMode(mode);
+          audioEngine.setAuditionMode(mode);
+        }}
+        onPlayPause={handlePlayPause}
+        onStop={handleStop}
+        onToggleLoop={() => {
+          if (!activeProject) return;
+          updateProject(activeProject.id, (p) => ({
+            ...p,
+            loopEnabled: !p.loopEnabled,
+            loopEndSec: p.loopEndSec > p.loopStartSec ? p.loopEndSec : durationSec,
+          }));
+        }}
+        onImportClick={() => globalImportRef.current?.click()}
+        onExportClick={() => setActiveSection('export')}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <TransportBar
-          project={activeProject}
-          sectionLabel={SECTION_LABELS[activeSection]}
-          isPlaying={isPlaying}
-          currentTimeSec={currentTimeSec}
-          durationSec={durationSec}
-          auditionMode={auditionMode}
-          onAuditionModeChange={(mode) => {
-            setAuditionMode(mode);
-            audioEngine.setAuditionMode(mode);
-          }}
-          onPlayPause={handlePlayPause}
-          onStop={handleStop}
-          onToggleLoop={() => {
-            if (!activeProject) return;
-            updateProject(activeProject.id, (p) => ({
-              ...p,
-              loopEnabled: !p.loopEnabled,
-              loopEndSec: p.loopEndSec > p.loopStartSec ? p.loopEndSec : durationSec,
-            }));
-          }}
-          onImportClick={() => globalImportRef.current?.click()}
-          onExportClick={() => setActiveSection('export')}
-        />
-
-        <main className="flex-1 min-h-0 overflow-y-auto bg-obsidian">
+      <main className="flex-1 min-h-0 overflow-y-auto bg-obsidian">
           {activeSection === 'home' && (
             <HomeView
               projects={projects}
@@ -994,8 +1179,7 @@ export default function App() {
               onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
             />
           )}
-        </main>
-      </div>
+      </main>
 
       {/* Global hidden audio importer */}
       <input

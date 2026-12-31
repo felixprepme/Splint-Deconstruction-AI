@@ -317,11 +317,11 @@ export function SeparationView({
             <div className="flex items-center gap-2">
               <SplitSquareHorizontal size={16} className="text-accent-cyan" />
               <h2 className="text-[14px] font-semibold text-ink-primary">
-                Instant Browser DSP Stem Split
+                Clean Browser DSP Stem Split
               </h2>
             </div>
             <p className="text-[12px] leading-relaxed text-ink-secondary">
-              Runs immediately on real audio samples using phase-coherent STFT overlap-add harmonic/percussive + Mid/Side masks. All stems sum cleanly back to the original in <strong>Delta</strong> mode. Explicitly <strong>non-AI</strong> preview until your PyTorch worker connects.
+              Uses <strong>zero-phase Linkwitz-Riley (LR4)</strong> time-domain crossovers, an invertible <strong>Mid / Side</strong> matrix, and <strong>4096-pt 2D-smoothed Wiener HPSS</strong> to avoid robotic musical noise. For 100% isolated dry vocals or drums with zero bleed, run the connected <strong>PyTorch Demucs / BS-RoFormer worker</strong> on the left.
             </p>
             <div className="space-y-2 pt-1">
               <button
@@ -329,21 +329,21 @@ export function SeparationView({
                 disabled={busy || separationBusy}
                 className="glass-btn w-full rounded-md px-3 py-2 text-[12px] font-semibold disabled:opacity-40 transition-colors"
               >
-                Split into 6 Real Stems (Vocals / Drums / Bass / Gtr / Keys / Ambience)
+                Split into 6 Clean DSP Stems (LR4 + HPSS + M/S)
               </button>
               <button
                 onClick={() => void handleBrowserSplit('core_4')}
                 disabled={busy || separationBusy}
                 className="w-full rounded-md border border-maroon-bright/45 bg-maroon-deep/65 px-3 py-2 text-[12px] font-medium text-[#ffe4ea] hover:bg-maroon-mid/80 disabled:opacity-40 transition-colors"
               >
-                Split into 4 Real Stems (Vocals / Drums / Bass / Other)
+                Split into 4 Clean DSP Stems (Vocals / Drums / Bass / Wide)
               </button>
               <button
                 onClick={() => void handleBrowserSplit('mid_side')}
                 disabled={busy || separationBusy || activeParent.metadata.channels < 2}
                 className="w-full rounded-md border border-hairline-strong bg-obsidian/80 px-3 py-1.5 text-[12px] font-medium text-ink-secondary hover:text-ink-primary disabled:opacity-40 transition-colors"
               >
-                Mid / Side Stereo Matrix (L+R / L-R)
+                Exact Mid / Side Matrix (Zero Artifacts · L+R / L-R)
               </button>
             </div>
             {separationProgress && (

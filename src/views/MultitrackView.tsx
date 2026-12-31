@@ -10,6 +10,7 @@ import {
   ZoomOut,
   Activity,
   Layers,
+  X,
 } from 'lucide-react';
 import {
   AudioTrackRecord,
@@ -56,6 +57,7 @@ export function MultitrackView({
 }: MultitrackViewProps) {
   const [zoom, setZoom] = useState(1);
   const [selectedTrackId, setSelectedTrackId] = useState<string>(project?.tracks[0]?.id ?? '');
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [markerLabel, setMarkerLabel] = useState('');
   const [splitMode, setSplitMode] = useState<BrowserSplitMode>('full_6');
 
@@ -143,18 +145,18 @@ export function MultitrackView({
               className="bg-transparent px-2 py-1 text-[11px] font-medium text-accent-cyan focus:outline-none"
               aria-label="Stem split mode"
             >
-              <option value="full_6" className="bg-charcoal text-ink-primary">6-Stem STFT</option>
-              <option value="core_4" className="bg-charcoal text-ink-primary">4-Stem STFT</option>
-              <option value="mid_side" className="bg-charcoal text-ink-primary">Mid / Side</option>
+              <option value="full_6" className="bg-charcoal text-ink-primary">6-Stem Clean DSP</option>
+              <option value="core_4" className="bg-charcoal text-ink-primary">4-Stem Clean DSP</option>
+              <option value="mid_side" className="bg-charcoal text-ink-primary">Mid / Side (Exact)</option>
             </select>
             <button
               onClick={() => void onQuickSeparate(selectedTrack.id, splitMode)}
               disabled={separationBusy}
               className="glass-btn flex h-6 items-center gap-1.5 rounded px-2.5 text-[11px] font-semibold disabled:opacity-45 whitespace-nowrap"
-              title="Run real phase-coherent browser DSP stem separation on the selected track (non-AI)"
+              title="Zero-phase LR4 + 4096-pt 2D-smoothed Wiener split (smooth preview). Connect local PyTorch Demucs worker for studio-isolated vocals/drums."
             >
               <Layers size={11} />
-              <span>{separationBusy ? 'Splitting…' : 'Separate Stems'}</span>
+              <span>{separationBusy ? 'Separating…' : 'Separate Stems'}</span>
             </button>
           </div>
 
@@ -202,10 +204,226 @@ export function MultitrackView({
         </div>
       )}
 
-      {/* Main Split: Timeline Tracks + Track Inspector */}
+      {/* Main Split: Left Portrait Track Inspector + Timeline Tracks */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
+        {/* Left Portrait Track Inspector (Logic Pro-style Channel Strip) */}
+        {inspectorOpen && (
+          <aside className="flex w-[216px] shrink-0 flex-col border-r border-hairline bg-charcoal overflow-y-auto p-3.5 justify-between gap-4">
+            <div className="space-y-4">
+              {/* Track Identity Header */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-accent-cyan/80">
+                    Inspector
+                  </span>
+                  <button
+                    onClick={() => setInspectorOpen(false)}
+                    className="flex h-5 w-5 items-center justify-center rounded text-ink-muted hover:bg-slate-panel hover:text-ink-primary transition-colors"
+                    title="Hide track inspector"
+                    aria-label="Hide track inspector"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                <div className="flex items-center gap-2 pt-0.5">
+                  <span
+                    className="h-5 w-1.5 shrink-0 rounded-sm"
+                    style={{ backgroundColor: selectedTrack.color }}
+                  />
+                  <h2 className="truncate text-[14px] font-semibold text-ink-primary leading-tight">
+                    {selectedTrack.name}
+                  </h2>
+                </div>
+                <p className="text-[11px] leading-snug text-ink-secondary">
+                  {selectedTrack.extractionMethod}
+                </p>
+              </div>
+
+              {/* Portrait Channel Strip: M/S/Ø + Vertical Fader */}
+              <div className="rounded-lg border border-hairline bg-obsidian/70 p-3 space-y-3">
+                <div className="flex items-center justify-center gap-1.5">
+                  <button
+                    onClick={() => onUpdateTrack(selectedTrack.id, { mute: !selectedTrack.mute })}
+                    className={`h-6 flex-1 rounded text-[11px] font-semibold transition-colors ${
+                      selectedTrack.mute
+                        ? 'bg-red-500/25 text-red-300 border border-red-500/40'
+                        : 'bg-graphite text-ink-secondary hover:text-ink-primary'
+                    }`}
+                    title="Mute track"
+                  >
+                    M
+                  </button>
+                  <button
+                    onClick={() => onUpdateTrack(selectedTrack.id, { solo: !selectedTrack.solo })}
+                    className={`h-6 flex-1 rounded text-[11px] font-semibold transition-colors ${
+                      selectedTrack.solo
+                        ? 'bg-amber-500/25 text-amber-200 border border-amber-500/40'
+                        : 'bg-graphite text-ink-secondary hover:text-ink-primary'
+                    }`}
+                    title="Solo track"
+                  >
+                    S
+                  </button>
+                  <button
+                    onClick={() => onUpdateTrack(selectedTrack.id, { phaseInvert: !selectedTrack.phaseInvert })}
+                    className={`h-6 flex-1 rounded font-mono text-[11px] font-semibold transition-colors ${
+                      selectedTrack.phaseInvert
+                        ? 'bg-accent-violet/25 text-violet-200 border border-accent-violet/40'
+                        : 'bg-graphite text-ink-secondary hover:text-ink-primary'
+                    }`}
+                    title="Invert phase (180°)"
+                  >
+                    Ø
+                  </button>
+                </div>
+
+                {/* Tall Portrait Volume Fader */}
+                <div className="flex flex-col items-center gap-1.5 py-1">
+                  <div className="flex h-[150px] items-center justify-center gap-2.5">
+                    <div className="flex h-full flex-col justify-between py-0.5 text-right font-mono text-[9px] text-ink-muted tabular-nums select-none">
+                      <span>+6</span>
+                      <span>0</span>
+                      <span>-12</span>
+                      <span>-24</span>
+                      <span>-∞</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-48}
+                      max={6}
+                      step={0.5}
+                      value={selectedTrack.volumeDb}
+                      onChange={(e) =>
+                        onUpdateTrack(selectedTrack.id, { volumeDb: Number(e.target.value) })
+                      }
+                      className="studio-fader h-full"
+                      aria-label="Channel volume fader"
+                    />
+                  </div>
+                  <span className="font-mono text-[11px] font-medium text-accent-cyan tabular-nums">
+                    {selectedTrack.volumeDb <= -48
+                      ? '-∞ dB'
+                      : `${selectedTrack.volumeDb > 0 ? '+' : ''}${selectedTrack.volumeDb.toFixed(1)} dB`}
+                  </span>
+                </div>
+
+                {/* Stereo Pan & Clip Gain */}
+                <div className="space-y-2.5 border-t border-hairline/80 pt-2.5 text-[11px]">
+                  <div>
+                    <div className="flex justify-between text-ink-secondary">
+                      <span>Pan</span>
+                      <span className="font-mono tabular-nums">
+                        {Math.abs(selectedTrack.pan) < 0.04
+                          ? 'C'
+                          : selectedTrack.pan < 0
+                            ? `L${Math.round(-selectedTrack.pan * 100)}`
+                            : `R${Math.round(selectedTrack.pan * 100)}`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-1}
+                      max={1}
+                      step={0.02}
+                      value={selectedTrack.pan}
+                      onChange={(e) =>
+                        onUpdateTrack(selectedTrack.id, { pan: Number(e.target.value) })
+                      }
+                      className="studio-slider mt-1 w-full"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-ink-secondary">
+                      <span>Clip Gain</span>
+                      <span className="font-mono tabular-nums">{formatDb(selectedTrack.clipGainDb)}</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-18}
+                      max={12}
+                      step={0.5}
+                      value={selectedTrack.clipGainDb}
+                      onChange={(e) =>
+                        onUpdateTrack(selectedTrack.id, { clipGainDb: Number(e.target.value) })
+                      }
+                      className="studio-slider mt-1 w-full"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Compact Portrait Metadata */}
+              <dl className="space-y-1.5 border-t border-hairline pt-3 text-[11px]">
+                <div className="flex justify-between gap-2">
+                  <dt className="text-ink-muted">Format</dt>
+                  <dd className="truncate font-mono text-ink-primary">{selectedTrack.metadata.formatLabel}</dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-ink-muted">Rate</dt>
+                  <dd className="font-mono text-ink-primary tabular-nums">
+                    {(selectedTrack.metadata.sampleRate / 1000).toFixed(1)} kHz
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-ink-muted">Depth</dt>
+                  <dd className="font-mono text-ink-primary tabular-nums">
+                    {selectedTrack.metadata.bitDepth ? `${selectedTrack.metadata.bitDepth}-bit` : '—'}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-ink-muted">Peak/RMS</dt>
+                  <dd className="font-mono text-ink-primary tabular-nums">
+                    {formatDb(selectedTrack.metadata.peakDb)} / {formatDb(selectedTrack.metadata.rmsDb)}
+                  </dd>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <dt className="text-ink-muted">Size</dt>
+                  <dd className="font-mono text-ink-primary tabular-nums">
+                    {formatBytes(selectedTrack.metadata.fileSizeBytes)}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+
+            {/* Portrait Action Stack */}
+            <div className="space-y-1.5 border-t border-hairline pt-3">
+              <button
+                onClick={() => onNavigate('spectral')}
+                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-hairline-strong bg-graphite px-2.5 py-1.5 text-[11px] font-medium text-ink-primary hover:bg-slate-panel transition-colors"
+              >
+                <Activity size={12} />
+                <span>Spectral Editor</span>
+              </button>
+              <button
+                onClick={() => onNavigate('separation')}
+                className="glass-btn flex w-full items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium transition-colors"
+              >
+                <Layers size={12} />
+                <span>Decompose Track</span>
+              </button>
+              <div className="flex gap-1.5 pt-0.5">
+                <button
+                  onClick={() => onDuplicateTrack(selectedTrack.id)}
+                  className="flex flex-1 items-center justify-center gap-1 rounded-md border border-hairline bg-obsidian px-2 py-1.5 text-[11px] text-ink-secondary hover:text-ink-primary transition-colors"
+                >
+                  <Copy size={11} />
+                  <span>Copy</span>
+                </button>
+                <button
+                  onClick={() => onDeleteTrack(selectedTrack.id)}
+                  disabled={project.tracks.length <= 1 || selectedTrack.locked}
+                  className="flex flex-1 items-center justify-center gap-1 rounded-md border border-hairline bg-obsidian px-2 py-1.5 text-[11px] text-red-400 hover:bg-red-500/10 disabled:opacity-35 transition-colors"
+                >
+                  <Trash2 size={11} />
+                  <span>Delete</span>
+                </button>
+              </div>
+            </div>
+          </aside>
+        )}
+
         {/* Track Lanes */}
-        <div className="flex-1 overflow-y-auto bg-obsidian">
+        <div className="flex-1 min-w-0 overflow-y-auto bg-obsidian">
           {/* Ruler / Markers Bar */}
           <div className="sticky top-0 z-10 flex border-b border-hairline bg-charcoal">
             <div className="w-[260px] shrink-0 border-r border-hairline px-3 py-1.5 text-[11px] font-medium text-ink-muted flex items-center justify-between">
@@ -214,7 +432,7 @@ export function MultitrackView({
             </div>
             <div className="flex-1 overflow-hidden px-3 py-1.5 flex items-center gap-3 overflow-x-auto">
               {project.markers.length === 0 ? (
-                <span className="text-[11px] text-ink-muted">Click any waveform to seek · Add markers at playhead</span>
+                <span className="text-[11px] text-ink-muted">Click any waveform to seek · Click a track for left inspector</span>
               ) : (
                 project.markers.map((m) => (
                   <button
@@ -240,8 +458,11 @@ export function MultitrackView({
               return (
                 <div
                   key={track.id}
-                  onClick={() => setSelectedTrackId(track.id)}
-                  className={`flex min-h-[96px] transition-colors ${
+                  onClick={() => {
+                    setSelectedTrackId(track.id);
+                    setInspectorOpen(true);
+                  }}
+                  className={`flex min-h-[96px] cursor-pointer transition-colors ${
                     isSelected
                       ? 'bg-[#22121b] ring-1 ring-inset ring-accent-blue/35'
                       : 'bg-obsidian/90 hover:bg-[#190c13]'
@@ -372,118 +593,6 @@ export function MultitrackView({
           </div>
         </div>
 
-        {/* Right Track Inspector */}
-        <aside className="hidden xl:flex w-[270px] shrink-0 flex-col border-l border-hairline bg-charcoal overflow-y-auto p-4 space-y-5">
-          <div>
-            <p className="text-[11px] font-medium text-ink-muted">Selected Track</p>
-            <div className="mt-1 flex items-center gap-2">
-              <span className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: selectedTrack.color }} />
-              <h2 className="truncate text-[15px] font-semibold text-ink-primary">{selectedTrack.name}</h2>
-            </div>
-            <p className="mt-1 text-[12px] text-ink-secondary">{selectedTrack.extractionMethod}</p>
-          </div>
-
-          <dl className="space-y-2 border-t border-hairline pt-3 text-[12px]">
-            <div className="flex justify-between">
-              <dt className="text-ink-muted">Format</dt>
-              <dd className="font-mono text-ink-primary">{selectedTrack.metadata.formatLabel}</dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-ink-muted">Sample Rate</dt>
-              <dd className="font-mono text-ink-primary tabular-nums">
-                {(selectedTrack.metadata.sampleRate / 1000).toFixed(1)} kHz
-              </dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-ink-muted">Bit Depth</dt>
-              <dd className="font-mono text-ink-primary tabular-nums">
-                {selectedTrack.metadata.bitDepth ? `${selectedTrack.metadata.bitDepth}-bit` : '—'}
-              </dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-ink-muted">Peak / RMS</dt>
-              <dd className="font-mono text-ink-primary tabular-nums">
-                {formatDb(selectedTrack.metadata.peakDb)} / {formatDb(selectedTrack.metadata.rmsDb)}
-              </dd>
-            </div>
-            <div className="flex justify-between">
-              <dt className="text-ink-muted">Size</dt>
-              <dd className="font-mono text-ink-primary tabular-nums">
-                {formatBytes(selectedTrack.metadata.fileSizeBytes)}
-              </dd>
-            </div>
-          </dl>
-
-          <div className="space-y-3 border-t border-hairline pt-3 text-[12px]">
-            <div>
-              <div className="flex justify-between text-ink-secondary">
-                <span>Clip Gain</span>
-                <span className="font-mono tabular-nums">{formatDb(selectedTrack.clipGainDb)}</span>
-              </div>
-              <input
-                type="range"
-                min={-18}
-                max={12}
-                step={0.5}
-                value={selectedTrack.clipGainDb}
-                onChange={(e) => onUpdateTrack(selectedTrack.id, { clipGainDb: Number(e.target.value) })}
-                className="studio-slider mt-1.5 w-full"
-              />
-            </div>
-
-            <div>
-              <div className="flex justify-between text-ink-secondary">
-                <span>Stereo Pan</span>
-                <span className="font-mono tabular-nums">
-                  {Math.abs(selectedTrack.pan) < 0.04 ? 'Center' : selectedTrack.pan < 0 ? `L ${Math.round(-selectedTrack.pan * 100)}` : `R ${Math.round(selectedTrack.pan * 100)}`}
-                </span>
-              </div>
-              <input
-                type="range"
-                min={-1}
-                max={1}
-                step={0.02}
-                value={selectedTrack.pan}
-                onChange={(e) => onUpdateTrack(selectedTrack.id, { pan: Number(e.target.value) })}
-                className="studio-slider mt-1.5 w-full"
-              />
-            </div>
-          </div>
-
-          <div className="space-y-2 border-t border-hairline pt-3">
-            <button
-              onClick={() => onNavigate('spectral')}
-              className="flex w-full items-center justify-center gap-2 rounded-md border border-hairline-strong bg-graphite px-3 py-2 text-[12px] font-medium text-ink-primary hover:bg-slate-panel"
-            >
-              <Activity size={13} />
-              <span>Open in Spectral Editor</span>
-            </button>
-            <button
-              onClick={() => onNavigate('separation')}
-              className="flex w-full items-center justify-center gap-2 rounded-md border border-hairline-strong bg-graphite px-3 py-2 text-[12px] font-medium text-ink-primary hover:bg-slate-panel"
-            >
-              <Layers size={13} />
-              <span>Decompose This Track</span>
-            </button>
-            <div className="flex gap-2 pt-1">
-              <button
-                onClick={() => onDuplicateTrack(selectedTrack.id)}
-                className="flex flex-1 items-center justify-center gap-1 rounded-md border border-hairline bg-obsidian px-2 py-1.5 text-[11px] text-ink-secondary hover:text-ink-primary"
-              >
-                <Copy size={12} />
-                <span>Duplicate</span>
-              </button>
-              <button
-                onClick={() => onDeleteTrack(selectedTrack.id)}
-                disabled={project.tracks.length <= 1 || selectedTrack.locked}
-                className="flex flex-1 items-center justify-center gap-1 rounded-md border border-hairline bg-obsidian px-2 py-1.5 text-[11px] text-red-400 hover:bg-red-500/10 disabled:opacity-35"
-              >
-                <Trash2 size={12} />
-                <span>Delete</span>
-              </button>
-            </div>
-          </div>
-        </aside>
       </div>
     </div>
   );

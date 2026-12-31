@@ -141,6 +141,47 @@ app.post('/api/worker/jobs', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/worker/separate', async (req: Request, res: Response) => {
+  const workerBase = getValidatedWorkerBaseUrl();
+  if (!workerBase) {
+    res.status(503).json({
+      error:
+        'Neural separation backend is not connected. Set SPLINT_WORKER_URL to your local Python/PyTorch worker (python/worker.py) for studio-clean isolated Demucs stems.',
+      code: 'WORKER_NOT_CONFIGURED',
+    });
+    return;
+  }
+
+  const contentType = req.headers['content-type'] || 'application/octet-stream';
+  try {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const MAX_BYTES = 150 * 1024 * 1024; // 150 MB guard
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > MAX_BYTES) {
+        res.status(413).json({ error: 'Audio upload exceeds 150 MB limit.' });
+        return;
+      }
+      chunks.push(buf);
+    }
+    const rawBody = Buffer.concat(chunks);
+    const response = await fetch(`${workerBase}/v1/separate`, {
+      method: 'POST',
+      headers: { 'Content-Type': contentType },
+      body: rawBody,
+    });
+    const data = await response.json().catch(() => ({}));
+    res.status(response.status).json(data);
+  } catch {
+    res.status(502).json({
+      error: 'Failed to upload audio to local Python/PyTorch worker.',
+      code: 'WORKER_UNREACHABLE',
+    });
+  }
+});
+
 app.get('/api/worker/jobs/:jobId', async (req: Request, res: Response) => {
   const workerBase = getValidatedWorkerBaseUrl();
   const { jobId } = req.params;
@@ -158,6 +199,33 @@ app.get('/api/worker/jobs/:jobId', async (req: Request, res: Response) => {
     res.status(response.status).json(data);
   } catch {
     res.status(502).json({ error: 'Failed to query worker job status.' });
+  }
+});
+
+app.get('/api/worker/jobs/:jobId/stems/:stemName', async (req: Request, res: Response) => {
+  const workerBase = getValidatedWorkerBaseUrl();
+  const { jobId, stemName } = req.params;
+  if (!workerBase) {
+    res.status(503).json({ error: 'Neural worker not configured.' });
+    return;
+  }
+  if (!JOB_ID_PATTERN.test(jobId) || !JOB_ID_PATTERN.test(stemName)) {
+    res.status(400).json({ error: 'Invalid job or stem identifier.' });
+    return;
+  }
+  try {
+    const response = await fetch(
+      `${workerBase}/v1/jobs/${encodeURIComponent(jobId)}/stems/${encodeURIComponent(stemName)}`
+    );
+    if (!response.ok) {
+      res.status(response.status).json({ error: 'Stem file not available from worker.' });
+      return;
+    }
+    const arrayBuf = await response.arrayBuffer();
+    res.setHeader('Content-Type', 'audio/wav');
+    res.send(Buffer.from(arrayBuf));
+  } catch {
+    res.status(502).json({ error: 'Failed to fetch stem WAV from local worker.' });
   }
 });
 

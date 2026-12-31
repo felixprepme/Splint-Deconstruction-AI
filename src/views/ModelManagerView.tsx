@@ -74,7 +74,7 @@ export function ModelManagerView({
             <span>Connect Local GPU Worker (Included Blueprint)</span>
           </div>
           <pre className="overflow-x-auto font-mono text-[11px] leading-relaxed text-ink-secondary">
-{`pip install fastapi uvicorn torch torchaudio demucs soundfile numpy
+{`pip install fastapi uvicorn python-multipart torch torchaudio demucs soundfile numpy
 uvicorn native.python_worker.worker:app --host 127.0.0.1 --port 8765
 # Then set SPLINT_WORKER_URL=http://127.0.0.1:8765`}
           </pre>
