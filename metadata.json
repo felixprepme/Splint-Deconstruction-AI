@@ -1,0 +1,6 @@
+{
+  "name": "Splint Deconstruction AI",
+  "description": "Professional AI audio deconstruction workstation for stem separation, recursive source extraction, spectral editing, and multitrack analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
